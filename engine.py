@@ -7,7 +7,7 @@ def is_valid_vc(vc_str):
     if not vc_str:
         return False
     vc_u = str(vc_str).strip().upper()
-    invalid_keywords = ['COLUMN LABELS', 'ROW LABELS', 'GRAND TOTAL', 'COUNT OF', 'SUM OF', '(BLANK)', 'TOTAL', 'BATCH', 'LABEL', 'COLOUR', 'COLOR']
+    invalid_keywords = ['COLUMN LABELS', 'ROW LABELS', 'GRAND TOTAL', 'COUNT OF', 'SUM OF', '(BLANK)', 'TOTAL', 'BATCH', 'LABEL', 'COLOUR', 'COLOR', 'VEHICLE CODE', 'VC NO']
     if any(kw in vc_u for kw in invalid_keywords):
         return False
     if vc_u.isdigit() and len(vc_u) < 8:
@@ -15,6 +15,716 @@ def is_valid_vc(vc_str):
     if len(vc_u) < 4:
         return False
     return True
+
+
+def _copy_row_style(ws, src_row, dst_row, max_col):
+    from copy import copy
+    if src_row in ws.row_dimensions and ws.row_dimensions[src_row].height is not None:
+        ws.row_dimensions[dst_row].height = ws.row_dimensions[src_row].height
+    for c in range(1, max_col + 1):
+        src = ws.cell(src_row, c)
+        dst = ws.cell(dst_row, c)
+        if src.has_style:
+            dst.font = copy(src.font)
+            dst.border = copy(src.border)
+            dst.fill = copy(src.fill)
+            dst.number_format = copy(src.number_format)
+            dst.protection = copy(src.protection)
+            dst.alignment = copy(src.alignment)
+
+
+def _shift_rows_down(ws, start_row, n_insert, max_col):
+    from copy import copy
+    if n_insert <= 0:
+        return
+    orig_max_row = ws.max_row
+    shifted_merges = []
+    for rng in list(ws.merged_cells.ranges):
+        if rng.min_row >= start_row:
+            shifted_merges.append((rng.min_col, rng.min_row + n_insert, rng.max_col, rng.max_row + n_insert))
+            ws.unmerge_cells(str(rng))
+
+    for r in range(orig_max_row, start_row - 1, -1):
+        nr = r + n_insert
+        if r in ws.row_dimensions and ws.row_dimensions[r].height is not None:
+            ws.row_dimensions[nr].height = ws.row_dimensions[r].height
+        for c in range(1, max_col + 1):
+            src = ws.cell(r, c)
+            dst = ws.cell(nr, c)
+            dst.value = src.value
+            if src.has_style:
+                dst.font = copy(src.font)
+                dst.border = copy(src.border)
+                dst.fill = copy(src.fill)
+                dst.number_format = copy(src.number_format)
+                dst.protection = copy(src.protection)
+                dst.alignment = copy(src.alignment)
+            src.value = None
+
+    for min_c, min_r, max_c, max_r in shifted_merges:
+        ws.merge_cells(start_row=min_r, start_column=min_c, end_row=max_r, end_column=max_c)
+
+
+def _infer_tcf1_metadata(vc, desc="", clr=""):
+    vc_s = str(vc or "").strip().upper()
+    d_s = str(desc or "").upper()
+    clr_s = str(clr or "").strip().upper()
+    svc = vc_s[:9] if len(vc_s) >= 9 else vc_s
+    suf = vc_s[8:] if len(vc_s) >= 12 else ""
+
+    dt_suffixes = {
+        "APWR", "ARUR", "AR9R", "AQTR", "ARKR", "AQ7R", "AQ5R",
+        "AKUR", "ANGR", "AR0R", "AR1R", "APPR", "AQIR", "ARAR", "ARIR", "ARJR",
+    }
+    if clr_s:
+        stdt = "DT" if "-" in clr_s else "ST"
+    elif suf in dt_suffixes:
+        stdt = "DT"
+    else:
+        stdt = "ST"
+
+    clr_out = clr_s if clr_s else ("PSW" if suf == "AIJR" else ("PSW-GBK" if suf == "APWR" else None))
+
+    if vc_s.startswith("5442") or "ALTROZ" in d_s:
+        ppl = "Altroz"
+    elif vc_s.startswith("5468") or "PUNCH.EV" in d_s or "PUNCH EV" in d_s:
+        ppl = "Nova MCE"
+    elif vc_s.startswith("5485") or " SA" in d_s:
+        ppl = "Punch SA"
+    else:
+        ppl = "Punch MCE"
+
+    eng_short = None
+    engine_code = None
+    if ppl == "Nova MCE":
+        eng_short = "LR"
+        engine_code = 546880400101
+    elif ppl == "Punch MCE":
+        if "CNG" in d_s and "AMT" in d_s:
+            eng_short, engine_code = "CNG AMT", "54970000PTP031"
+        elif "CNG" in d_s or svc.startswith(("54971225", "549718", "549722", "549728", "549734", "549740", "549746")):
+            eng_short, engine_code = "CNG", "54970000PTP005"
+        elif "TC" in d_s:
+            eng_short, engine_code = "TC", "54970000PTP002"
+        elif "AMT" in d_s or "PAMT" in d_s:
+            eng_short, engine_code = "AMT", "54970000PTP004"
+        elif "PMT" in d_s or " MT" in d_s:
+            eng_short, engine_code = "MT ESS", "54970000PTP003"
+    elif ppl == "Punch SA":
+        if "AMT" in d_s and vc_s.startswith("5485"):
+            eng_short, engine_code = "AMT", "54850000PTP002"
+        elif "TC" in d_s:
+            eng_short, engine_code = "TC", "54970000PTP002"
+        elif "PMT" in d_s or " MT" in d_s:
+            eng_short, engine_code = "MT ESS", "54970000PTP006"
+    elif ppl == "Altroz":
+        if "DMT" in d_s:
+            eng_short, engine_code = "DMT", "54420000PTD003"
+        elif "CNG" in d_s:
+            eng_short, engine_code = "CNG", "54420000PTP034"
+        elif "DCT" in d_s or "PDCA" in d_s:
+            eng_short, engine_code = "DCT", "54420000PTP025"
+        elif "AMT" in d_s or "PAMT" in d_s:
+            eng_short, engine_code = "AMT", "54420000PTP032"
+        elif "PMT" in d_s or " MT" in d_s:
+            eng_short, engine_code = "MT", "54420000PTP020"
+
+    return eng_short, ppl, stdt, engine_code, svc, clr_out
+
+
+def _infer_tcf2_metadata(vc, desc="", clr=""):
+    vc_s = str(vc or "").strip().upper()
+    d_s = str(desc or "").upper()
+    clr_s = str(clr or "").strip().upper()
+    svc = vc_s[:9] if len(vc_s) >= 9 else vc_s
+    suf = vc_s[8:] if len(vc_s) >= 12 else ""
+
+    if "HARRIER.EV" in d_s or vc_s.startswith(("5473", "5612")):
+        ppl = "Harrier EV"
+    elif "SAFARI.EV" in d_s or vc_s.startswith("5483"):
+        ppl = "Safari EV"
+    elif "HARRIER" in d_s or vc_s.startswith(("5465", "5478", "5604", "5609", "5618")):
+        ppl = "Harrier"
+    elif "SAFARI" in d_s or vc_s.startswith(("5466", "5479", "5605", "5608", "5610", "5620")):
+        ppl = "Safari"
+    else:
+        ppl = None
+
+    dt_suffixes = {
+        "APWR", "APXR", "APYR", "APZR", "AQ3R", "AQ5R", "AQ6R", "AQ7R",
+        "AQFR", "AQGR", "AQHR", "AQIR", "AQLR", "AQTR", "ARLR", "ARWR",
+        "AQRR", "ARAR", "ASYR", "ASZR", "ATBR", "ATCR", "ATTR", "XXXX",
+    }
+    if clr_s:
+        stdt = "DT" if "-" in clr_s else "ST"
+    elif suf in dt_suffixes:
+        stdt = "DT"
+    else:
+        stdt = "ST"
+
+    eng_short = None
+    engine_pn = None
+    if ppl == "Harrier EV":
+        eng_short = "4X2 LR"
+        engine_pn = 547380400103
+    elif ppl == "Safari EV":
+        eng_short = "4X2 LR"
+        engine_pn = "547380400103,"
+    elif vc_s.startswith(("5478", "5479", "5609", "5610")) or " P " in d_s or " BS6 P" in d_s or " P2 P" in d_s:
+        if " A " in d_s or " AT" in d_s:
+            eng_short, engine_pn = "TGDi AT", "54780000PTP002"
+        elif " M " in d_s or " MT" in d_s:
+            eng_short, engine_pn = "TGDi MT", "54780000PTP001"
+    elif vc_s.startswith(("5465", "5466", "5604", "5605", "5608", "5618", "5620")) or " D " in d_s or " BS6 D" in d_s or " P2 D" in d_s:
+        if " A " in d_s or " AT" in d_s:
+            eng_short, engine_pn = "AT", 572900000118
+        elif " M " in d_s or " MT" in d_s:
+            eng_short, engine_pn = "MT", 572900000120
+
+    return eng_short, ppl, stdt, engine_pn, svc
+
+
+def _find_total_row_color_plan(ws, data_start, is_tcf1):
+    sum_col = 11 if is_tcf1 else 12
+    for r in range(data_start, ws.max_row + 1):
+        vc_val = ws.cell(r, 3).value
+        fv = ws.cell(r, sum_col).value
+        if (vc_val is None or str(vc_val).strip() == "") and isinstance(fv, str) and "=SUM(" in fv.upper():
+            return r
+    # Fallback: first blank Col C row after populated VCs
+    last_vc = data_start - 1
+    for r in range(data_start, ws.max_row + 1):
+        if ws.cell(r, 3).value is not None and str(ws.cell(r, 3).value).strip() != "":
+            last_vc = r
+    return last_vc + 1
+
+
+def repair_workbook_structure_and_formulas(wb, track, extra_vc_info=None, include_extra_vcs=False):
+    """
+    Keeps VIN Color Plan and Plan Summary resilient when new VCs are added manually or arrive
+    in Today's VIN List / Paint Float / BIW / Day 1 Sequence:
+    1. Auto-appends any active VC missing from VIN Color Plan / Vin Color Plan before Total row.
+    2. Restores COUNTIF, LEFT, SUM, Model Ratio, Painting Ratio, and biw Next 2 days VLOOKUP formulas.
+    3. Auto-adds missing active Short VCs to Plan Summary before the appropriate section subtotal.
+    4. Replaces blank or accidentally hardcoded Actual VIN / Expected VIN / Day 1-4 cells with SUMIF formulas,
+       and aligns section subtotals and Engine Summary SUMIF ranges.
+    """
+    from openpyxl.utils import get_column_letter
+
+    is_tcf1 = (track == "TCF1")
+    color_sheet_name = "VIN Color Plan" if "VIN Color Plan" in wb.sheetnames else ("Vin Color Plan" if "Vin Color Plan" in wb.sheetnames else None)
+    if not color_sheet_name:
+        return wb
+
+    ve_sheet_name = "VIN & Expected VIN" if "VIN & Expected VIN" in wb.sheetnames else ("VIN & Expected VIN " if "VIN & Expected VIN " in wb.sheetnames else None)
+    ve_ref_name = f"'{ve_sheet_name}'" if ve_sheet_name else "'VIN & Expected VIN'"
+    vcp_ref_name = f"'{color_sheet_name}'"
+
+    ws_vcp = wb[color_sheet_name]
+    data_start = 3 if is_tcf1 else 2
+
+    # Fix '#REF!' VLOOKUPs in biw Next 2 days (TCF-1)
+    if "biw Next 2 days" in wb.sheetnames:
+        ws_biw = wb["biw Next 2 days"]
+        for r in range(2, ws_biw.max_row + 1):
+            fv = ws_biw.cell(r, 5).value
+            if isinstance(fv, str) and "#REF!" in fv.upper():
+                ws_biw.cell(r, 5).value = f"=VLOOKUP(B{r},{vcp_ref_name}!C:E,3,0)"
+
+    # Gather descriptions/colors & active VCs from workbook sheets + extra_vc_info
+    observed_info = {}
+    if extra_vc_info:
+        for k, v in extra_vc_info.items():
+            if k and is_valid_vc(k):
+                vc_u = str(k).strip().upper()
+                d_v, c_v = (v[0] if len(v) > 0 else ""), (v[1] if len(v) > 1 else "")
+                observed_info[vc_u] = (d_v or "", c_v or "")
+
+    active_vcs = []
+    if include_extra_vcs and extra_vc_info:
+        active_vcs.extend(k.strip().upper() for k in extra_vc_info.keys() if is_valid_vc(k))
+
+    if ve_sheet_name:
+        ws_ve = wb[ve_sheet_name]
+        for r in range(3, ws_ve.max_row + 1):
+            for vc_col, d_col, c_col in [(2, 3, 4), (7, 8, 9)]:
+                v = ws_ve.cell(r, vc_col).value
+                if v is not None and is_valid_vc(v):
+                    vc_u = str(v).strip().upper()
+                    active_vcs.append(vc_u)
+                    d_val = str(ws_ve.cell(r, d_col).value or "").strip()
+                    c_val = str(ws_ve.cell(r, c_col).value or "").strip()
+                    prev_d, prev_c = observed_info.get(vc_u, ("", ""))
+                    if d_val or c_val or vc_u not in observed_info:
+                        observed_info[vc_u] = (d_val or prev_d, c_val or prev_c)
+
+    if "Day 1 Sequence" in wb.sheetnames:
+        ws_d1 = wb["Day 1 Sequence"]
+        for r in range(3, ws_d1.max_row + 1):
+            v = ws_d1.cell(r, 2).value
+            if v is not None and is_valid_vc(v):
+                vc_u = str(v).strip().upper()
+                active_vcs.append(vc_u)
+                d_val = str(ws_d1.cell(r, 3).value or "").strip()
+                c_val = str(ws_d1.cell(r, 4).value or "").strip()
+                prev_d, prev_c = observed_info.get(vc_u, ("", ""))
+                if d_val or c_val or vc_u not in observed_info:
+                    observed_info[vc_u] = (d_val or prev_d, c_val or prev_c)
+
+    if "biw Next 2 days" in wb.sheetnames:
+        ws_biw = wb["biw Next 2 days"]
+        for c_idx in (2, 3, 4):
+            for r in range(2, ws_biw.max_row + 1):
+                v = ws_biw.cell(r, c_idx).value
+                if v is not None and is_valid_vc(v):
+                    active_vcs.append(str(v).strip().upper())
+
+    total_row = _find_total_row_color_plan(ws_vcp, data_start, is_tcf1)
+    existing_vcp = {}
+    max_sr = 0
+    for r in range(data_start, total_row):
+        sr_v = ws_vcp.cell(r, 1).value
+        if isinstance(sr_v, (int, float)):
+            max_sr = max(max_sr, int(sr_v))
+        vc_v = ws_vcp.cell(r, 3).value
+        if vc_v is not None and str(vc_v).strip() != "":
+            existing_vcp[str(vc_v).strip().upper()] = r
+
+    # Preserve unique missing VCs in order of appearance
+    missing_vcp_vcs = []
+    seen_missing = set()
+    for vc_u in active_vcs:
+        if vc_u not in existing_vcp and vc_u not in seen_missing:
+            missing_vcp_vcs.append(vc_u)
+            seen_missing.add(vc_u)
+
+    added_full_vcs = []
+    if missing_vcp_vcs:
+        max_col_vcp = max(ws_vcp.max_column, 18 if is_tcf1 else 21)
+        _shift_rows_down(ws_vcp, total_row, len(missing_vcp_vcs), max_col_vcp)
+        style_src = max(data_start, total_row - 1)
+        for i, vc_u in enumerate(missing_vcp_vcs):
+            nr = total_row + i
+            _copy_row_style(ws_vcp, style_src, nr, max_col_vcp)
+            d_val, c_val = observed_info.get(vc_u, ("", ""))
+            ws_vcp.cell(nr, 1).value = max_sr + i + 1
+            ws_vcp.cell(nr, 3).value = vc_u
+            if is_tcf1:
+                eng_s, ppl, stdt, _eng_cd, svc, clr_out = _infer_tcf1_metadata(vc_u, d_val, c_val)
+                ws_vcp.cell(nr, 2).value = eng_s
+                ws_vcp.cell(nr, 4).value = svc
+                ws_vcp.cell(nr, 5).value = d_val or f"NEW VC ({svc})"
+                ws_vcp.cell(nr, 6).value = clr_out
+                ws_vcp.cell(nr, 8).value = ppl
+                ws_vcp.cell(nr, 9).value = stdt
+                ws_vcp.cell(nr, 16).value = 0
+            else:
+                eng_s, ppl, stdt, _eng_pn, svc = _infer_tcf2_metadata(vc_u, d_val, c_val)
+                ws_vcp.cell(nr, 2).value = eng_s
+                ws_vcp.cell(nr, 4).value = f"=LEFT(C{nr},9)"
+                ws_vcp.cell(nr, 5).value = d_val or f"NEW VC ({svc})"
+                ws_vcp.cell(nr, 6).value = c_val or None
+                ws_vcp.cell(nr, 8).value = ppl
+                ws_vcp.cell(nr, 9).value = stdt
+                ws_vcp.cell(nr, 19).value = 0
+            existing_vcp[vc_u] = nr
+            added_full_vcs.append(vc_u)
+        total_row += len(missing_vcp_vcs)
+
+    last_data_row = total_row - 1
+    active_short_vcs = set()
+    vc_meta_by_short = {}
+    for vc_u in active_vcs:
+        if len(vc_u) >= 9:
+            active_short_vcs.add(vc_u[:9])
+
+    # Enforce formulas and missing metadata across all Color Plan data rows
+    for r in range(data_start, last_data_row + 1):
+        vc_raw = ws_vcp.cell(r, 3).value
+        if not vc_raw:
+            continue
+        vc_u = str(vc_raw).strip().upper()
+        desc_v = str(ws_vcp.cell(r, 5).value or "").strip()
+        clr_v = str(ws_vcp.cell(r, 6).value or "").strip()
+
+        if is_tcf1:
+            eng_s, ppl, stdt, eng_cd, svc, clr_out = _infer_tcf1_metadata(vc_u, desc_v, clr_v)
+            if not ws_vcp.cell(r, 4).value:
+                ws_vcp.cell(r, 4).value = svc
+            if ws_vcp.cell(r, 2).value is None and eng_s:
+                ws_vcp.cell(r, 2).value = eng_s
+            if ws_vcp.cell(r, 8).value is None and ppl:
+                ws_vcp.cell(r, 8).value = ppl
+            if ws_vcp.cell(r, 9).value is None and stdt:
+                ws_vcp.cell(r, 9).value = stdt
+            if ws_vcp.cell(r, 16).value is None:
+                ws_vcp.cell(r, 16).value = 0
+
+            ws_vcp.cell(r, 11).value = f"=COUNTIF('Day 1 Sequence'!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 12).value = f"=COUNTIF('biw Next 2 days'!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 13).value = f"=COUNTIF('biw Next 2 days'!C:C,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 14).value = f"=COUNTIF('biw Next 2 days'!D:D,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 17).value = f"=COUNTIF({ve_ref_name}!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 18).value = f"=COUNTIF({ve_ref_name}!G:G,{vcp_ref_name}!C{r})"
+            if svc not in vc_meta_by_short:
+                vc_meta_by_short[svc] = (desc_v or observed_info.get(vc_u, ("", ""))[0] or f"NEW VC ({svc})", eng_cd, ppl)
+        else:
+            eng_s, ppl, stdt, eng_pn, svc = _infer_tcf2_metadata(vc_u, desc_v, clr_v)
+            ws_vcp.cell(r, 4).value = f"=LEFT(C{r},9)"
+            ppl_cur = ws_vcp.cell(r, 8).value
+            if ppl_cur is None or (ppl == "Safari EV" and ppl_cur != "Safari EV") or (ppl == "Harrier EV" and ppl_cur != "Harrier EV"):
+                if ppl:
+                    ws_vcp.cell(r, 8).value = ppl
+            if ws_vcp.cell(r, 9).value is None and stdt:
+                ws_vcp.cell(r, 9).value = stdt
+
+            ws_vcp.cell(r, 12).value = f"=COUNTIF('Day 1 Sequence'!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 13).value = f"=COUNTIF('biw Next 2 days'!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 14).value = f"=COUNTIF('biw Next 2 days'!C:C,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 15).value = f"=COUNTIF('biw Next 2 days'!D:D,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 20).value = f"=COUNTIF({ve_ref_name}!B:B,{vcp_ref_name}!C{r})"
+            ws_vcp.cell(r, 21).value = f"=COUNTIF({ve_ref_name}!G:G,{vcp_ref_name}!C{r})"
+            if svc not in vc_meta_by_short:
+                vc_meta_by_short[svc] = (desc_v or observed_info.get(vc_u, ("", ""))[0] or f"NEW VC ({svc})", eng_pn, ppl or "Harrier")
+
+    # Fix Color Plan Total row and Ratio tables
+    if is_tcf1:
+        for col_idx in (11, 12, 13, 14, 17, 18):
+            ltr = get_column_letter(col_idx)
+            ws_vcp.cell(total_row, col_idx).value = f"=SUM({ltr}{data_start}:{ltr}{last_data_row})"
+    else:
+        tcf2_val_cols = (12, 13, 14, 15, 20, 21)
+        for col_idx in tcf2_val_cols:
+            ltr = get_column_letter(col_idx)
+            ws_vcp.cell(total_row, col_idx).value = f"=SUM({ltr}{data_start}:{ltr}{last_data_row})"
+
+        # Scan Model Ratio and Painting Ratio blocks below total_row
+        model_rows = []
+        paint_rows = []
+        mode = None
+        for r in range(total_row + 1, ws_vcp.max_row + 1):
+            e_val = str(ws_vcp.cell(r, 5).value or "").strip().upper()
+            f_val = str(ws_vcp.cell(r, 6).value or "").strip()
+            has_sum = isinstance(ws_vcp.cell(r, 12).value, str) and "=SUM(" in ws_vcp.cell(r, 12).value.upper()
+            if "MODEL RATIO" in e_val:
+                mode = "MODEL"
+            elif "PAINTING RATIO" in e_val:
+                mode = "PAINT"
+
+            if mode == "MODEL":
+                if f_val:
+                    model_rows.append(r)
+                elif has_sum and model_rows:
+                    for col_idx in tcf2_val_cols:
+                        ltr = get_column_letter(col_idx)
+                        ws_vcp.cell(r, col_idx).value = f"=SUM({ltr}{model_rows[0]}:{ltr}{model_rows[-1]})"
+                    mode = None
+            elif mode == "PAINT":
+                if f_val:
+                    paint_rows.append(r)
+                elif has_sum and paint_rows:
+                    for col_idx in tcf2_val_cols:
+                        ltr = get_column_letter(col_idx)
+                        ws_vcp.cell(r, col_idx).value = f"=SUM({ltr}{paint_rows[0]}:{ltr}{paint_rows[-1]})"
+                    mode = None
+
+        for r in model_rows:
+            for col_idx in tcf2_val_cols:
+                ltr = get_column_letter(col_idx)
+                ws_vcp.cell(r, col_idx).value = f"=SUMIF($H${data_start}:$H${last_data_row},F{r},{ltr}${data_start}:{ltr}${last_data_row})"
+        for r in paint_rows:
+            for col_idx in tcf2_val_cols:
+                ltr = get_column_letter(col_idx)
+                ws_vcp.cell(r, col_idx).value = f"=SUMIF($I${data_start}:$I${last_data_row},F{r},{ltr}${data_start}:{ltr}${last_data_row})"
+
+    added_short_vcs = []
+    if "Plan Summary" in wb.sheetnames:
+        ws_ps = wb["Plan Summary"]
+        if is_tcf1:
+            added_short_vcs = _sync_tcf1_plan_summary(ws_ps, vcp_ref_name, vc_meta_by_short, active_short_vcs)
+        else:
+            added_short_vcs = _sync_tcf2_plan_summary(ws_ps, vcp_ref_name, vc_meta_by_short, active_short_vcs)
+
+    prev_rep = getattr(wb, "auto_repaired_info", None) or {}
+    prev_full = list(prev_rep.get("added_vcs", []))
+    prev_short = list(prev_rep.get("added_short_vcs", []))
+    for vc_x in added_full_vcs:
+        if vc_x not in prev_full:
+            prev_full.append(vc_x)
+    for sc_x in added_short_vcs:
+        if sc_x not in prev_short:
+            prev_short.append(sc_x)
+    wb.auto_repaired_info = {
+        "added_vcs": prev_full,
+        "added_short_vcs": prev_short,
+    }
+    return wb
+
+
+def _sync_tcf1_plan_summary(ws_ps, vcp_ref_name, vc_meta_by_short, active_short_vcs):
+    from openpyxl.utils import get_column_letter
+
+    def locate_structure():
+        grand_total = None
+        subtotals = []  # ordered list of (section_tag, row_idx)
+        existing_shorts = set()
+        sec_prefixes = []
+        for r in range(4, ws_ps.max_row + 1):
+            a_val = str(ws_ps.cell(r, 1).value or "").strip()
+            a_up = a_val.upper()
+            c_val = str(ws_ps.cell(r, 3).value or "").strip().upper()
+            e_val = str(ws_ps.cell(r, 5).value or "").upper()
+            h_val = str(ws_ps.cell(r, 8).value or "").upper()
+            if a_up == "TOTAL" or ("TOTAL" in a_up and "+" in e_val):
+                grand_total = r
+                break
+            is_sub_row = (c_val == "") and (
+                "=SUM(" in e_val or "=SUM(" in h_val or
+                any(k in a_up for k in ("ALTROZ ICE", "PUNCH ICE", "PUNCH SOUTH AFRICA")) or
+                a_up.replace("  ", " ") == "PUNCH EV"
+            )
+            if is_sub_row:
+                if "ALTROZ" in a_up or any(p.startswith("5442") for p in sec_prefixes):
+                    tag = "ALTROZ"
+                elif "SOUTH AFRICA" in a_up or any(p.startswith("5485") for p in sec_prefixes):
+                    tag = "SA"
+                elif "EV" in a_up or any(p.startswith("5468") for p in sec_prefixes):
+                    tag = "EV"
+                else:
+                    tag = "PUNCH"
+                subtotals.append((tag, r))
+                sec_prefixes = []
+            elif c_val:
+                existing_shorts.add(c_val)
+                sec_prefixes.append(c_val)
+        return subtotals, grand_total, existing_shorts
+
+    subtotals, grand_total, existing_shorts = locate_structure()
+    if grand_total is None or not subtotals:
+        return []
+
+    sub_by_tag = {tag: sr for tag, sr in subtotals}
+    missing_shorts = sorted(s for s in active_short_vcs if s not in existing_shorts)
+    added_shorts = []
+    for svc in missing_shorts:
+        desc_v, eng_cd, ppl = vc_meta_by_short.get(svc, (f"NEW VC ({svc})", None, "Punch MCE"))
+        if ppl == "Altroz" and "ALTROZ" in sub_by_tag:
+            ins_row = sub_by_tag["ALTROZ"]
+        elif ppl == "Nova MCE" and "EV" in sub_by_tag:
+            ins_row = sub_by_tag["EV"]
+        elif ppl == "Punch SA" and "SA" in sub_by_tag:
+            ins_row = sub_by_tag["SA"]
+        else:
+            ins_row = sub_by_tag.get("PUNCH", subtotals[-1][1])
+
+        _shift_rows_down(ws_ps, ins_row, 1, 11)
+        style_src = max(4, ins_row - 1)
+        _copy_row_style(ws_ps, style_src, ins_row, 11)
+        ws_ps.cell(ins_row, 1).value = desc_v
+        ws_ps.cell(ins_row, 2).value = eng_cd
+        ws_ps.cell(ins_row, 3).value = svc
+        ws_ps.cell(ins_row, 4).value = 0
+        added_shorts.append(svc)
+        subtotals, grand_total, existing_shorts = locate_structure()
+        sub_by_tag = {tag: sr for tag, sr in subtotals}
+
+    prev_end = 3
+    tcf1_col_map = [(5, "Q"), (6, "R"), (8, "K"), (9, "L"), (10, "M"), (11, "N")]
+    ev_last_row = subtotals[-1][1] - 1
+    ev_sub_row = subtotals[-1][1]
+
+    for tag, sub_r in subtotals:
+        sec_start = prev_end + 1
+        sec_end = sub_r - 1
+        for r in range(sec_start, sec_end + 1):
+            if ws_ps.cell(r, 3).value:
+                for ps_col, vcp_col in tcf1_col_map:
+                    ws_ps.cell(r, ps_col).value = f"=SUMIF({vcp_ref_name}!D:D,'Plan Summary'!C{r},{vcp_ref_name}!{vcp_col}:{vcp_col})"
+        for c in (5, 6, 7, 8, 9, 10, 11):
+            ltr = get_column_letter(c)
+            ws_ps.cell(sub_r, c).value = f"=SUM({ltr}{sec_start}:{ltr}{sec_end})"
+        if tag == "EV":
+            ev_last_row = sec_end
+            ev_sub_row = sub_r
+        prev_end = sub_r
+
+    sub_row_nums = [sr for _, sr in subtotals]
+    for c in (4, 5, 6, 7, 8, 9, 10, 11):
+        ltr = get_column_letter(c)
+        refs = ",".join(f"{ltr}{sr}" for sr in sub_row_nums)
+        ws_ps.cell(grand_total, c).value = f"=SUM({refs})"
+
+    # Repair Engine Summary rows below grand_total
+    eng_start = None
+    eng_total_row = None
+    battery_row = None
+    for r in range(grand_total + 1, ws_ps.max_row + 1):
+        a_val = str(ws_ps.cell(r, 1).value or "").strip()
+        b_val = str(ws_ps.cell(r, 2).value or "").strip()
+        c_val = str(ws_ps.cell(r, 3).value or "").strip()
+        if "TOTAL" in a_val.upper() and "ENGINE" in a_val.upper():
+            eng_total_row = r
+            break
+        if a_val:
+            if eng_start is None:
+                eng_start = r
+            if "BATTERY" in c_val.upper() or a_val == "546880400101":
+                battery_row = r
+
+    if eng_start and eng_total_row:
+        for r in range(eng_start, eng_total_row):
+            if not ws_ps.cell(r, 1).value:
+                continue
+            if r == battery_row:
+                ws_ps.cell(r, 5).value = f"=E{ev_sub_row}"
+                ws_ps.cell(r, 6).value = f"=F{ev_sub_row}"
+                ws_ps.cell(r, 8).value = f"=SUMIF($B$4:$B${ev_last_row},A{r},H$4:H${ev_last_row})"
+                ws_ps.cell(r, 9).value = f"=SUMIF($B$4:$B${ev_last_row},A{r},I$4:I${ev_last_row})"
+                ws_ps.cell(r, 10).value = f"=J{ev_sub_row}"
+                ws_ps.cell(r, 11).value = f"=K{ev_sub_row}"
+            else:
+                for c in (5, 6, 8, 9, 10, 11):
+                    ltr = get_column_letter(c)
+                    ws_ps.cell(r, c).value = f"=SUMIF($B$4:$B${ev_last_row},A{r},{ltr}$4:{ltr}${ev_last_row})"
+
+        # Determine whether Altroz engine rows (e.g. D=0) should be included: always sum all engine rows eng_start..eng_total_row-1
+        for c in (4, 5, 6, 7, 8, 9, 10, 11):
+            ltr = get_column_letter(c)
+            ws_ps.cell(eng_total_row, c).value = f"=SUM({ltr}{eng_start}:{ltr}{eng_total_row - 1})"
+
+    return added_shorts
+
+
+def _sync_tcf2_plan_summary(ws_ps, vcp_ref_name, vc_meta_by_short, active_short_vcs):
+    from openpyxl.utils import get_column_letter
+
+    def locate_structure():
+        subtotals = []
+        grand_total = None
+        existing_shorts = set()
+        for r in range(4, ws_ps.max_row + 1):
+            b_val = ws_ps.cell(r, 2).value
+            d_val = ws_ps.cell(r, 4).value
+            f_val = ws_ps.cell(r, 6).value
+            i_val = ws_ps.cell(r, 9).value
+            if b_val is None and d_val is None:
+                is_sum_row = any(isinstance(x, str) and "=SUM(" in x.upper() for x in (f_val, i_val, ws_ps.cell(r, 5).value))
+                is_add_row = any(isinstance(x, str) and x.startswith("=") and "+" in x for x in (f_val, i_val, ws_ps.cell(r, 12).value))
+                if is_sum_row or is_add_row:
+                    # Grand total has comma-separated args or '+' summing multiple subtotals, OR follows all section subtotals right before blank/Engine
+                    fv_str = str(f_val or "").upper()
+                    iv_str = str(i_val or "").upper()
+                    if "," in fv_str or "," in iv_str or ("+" in fv_str) or ("+" in iv_str):
+                        grand_total = r
+                        break
+                    subtotals.append(r)
+            elif d_val is not None and str(d_val).strip() != "":
+                existing_shorts.add(str(d_val).strip().upper())
+            if isinstance(b_val, str) and "DIESEL" in b_val.upper():
+                break
+        return subtotals, grand_total, existing_shorts
+
+    subtotals, grand_total, existing_shorts = locate_structure()
+    if grand_total is None or not subtotals:
+        return []
+
+    available_engine_pns = set()
+    for r in range(grand_total + 1, ws_ps.max_row + 1):
+        b_v = ws_ps.cell(r, 2).value
+        if b_v is not None:
+            available_engine_pns.add(str(b_v).strip())
+
+    missing_shorts = sorted(s for s in active_short_vcs if s not in existing_shorts)
+    added_shorts = []
+    for svc in missing_shorts:
+        desc_v, eng_pn, ppl = vc_meta_by_short.get(svc, (f"NEW VC ({svc})", None, "Harrier"))
+        if eng_pn == "547380400103," and "547380400103," not in available_engine_pns and "547380400103" in available_engine_pns:
+            eng_pn = 547380400103
+        if ppl == "Harrier":
+            target_idx = 0
+        elif ppl == "Safari":
+            target_idx = min(1, len(subtotals) - 1)
+        elif ppl == "Harrier EV":
+            target_idx = min(2, len(subtotals) - 1)
+        else:
+            target_idx = len(subtotals) - 1
+
+        ins_row = subtotals[target_idx]
+        _shift_rows_down(ws_ps, ins_row, 1, 12)
+        style_src = max(4, ins_row - 1)
+        _copy_row_style(ws_ps, style_src, ins_row, 12)
+        ws_ps.cell(ins_row, 2).value = desc_v
+        ws_ps.cell(ins_row, 3).value = eng_pn
+        ws_ps.cell(ins_row, 4).value = svc
+        ws_ps.cell(ins_row, 5).value = 0
+        added_shorts.append(svc)
+        subtotals, grand_total, existing_shorts = locate_structure()
+
+    tcf2_col_map = [(6, "T"), (7, "U"), (9, "L"), (10, "M"), (11, "N"), (12, "O")]
+    prev_end = 3
+    for sub_r in subtotals:
+        sec_start = prev_end + 1
+        sec_end = sub_r - 1
+        for r in range(sec_start, sec_end + 1):
+            if ws_ps.cell(r, 4).value:
+                if ws_ps.cell(r, 5).value is None:
+                    ws_ps.cell(r, 5).value = 0
+                for ps_col, vcp_col in tcf2_col_map:
+                    ws_ps.cell(r, ps_col).value = f"=SUMIF({vcp_ref_name}!D:D,'Plan Summary'!D{r},{vcp_ref_name}!{vcp_col}:{vcp_col})"
+        for c in (5, 6, 7, 9, 10, 11, 12):
+            ltr = get_column_letter(c)
+            ws_ps.cell(sub_r, c).value = f"=SUM({ltr}{sec_start}:{ltr}{sec_end})"
+        prev_end = sub_r
+
+    last_model_end = subtotals[-1]
+    for c in (5, 6, 7, 9, 10, 11, 12):
+        ltr = get_column_letter(c)
+        refs = ",".join(f"{ltr}{sr}" for sr in subtotals)
+        ws_ps.cell(grand_total, c).value = f"=SUM({refs})"
+
+    # Repair Engine Summary rows below grand_total
+    eng_rows = []
+    ev_rows = []
+    ev_total_row = None
+    eng_grand_row = None
+    is_simple_eng_total = False
+    for r in range(grand_total + 1, ws_ps.max_row + 1):
+        b_val = ws_ps.cell(r, 2).value
+        c_val = str(ws_ps.cell(r, 3).value or "").strip()
+        b_up = str(b_val or "").strip().upper()
+        if "EV TOTAL" in b_up:
+            ev_total_row = r
+        elif "GRAND TOTAL" in b_up:
+            eng_grand_row = r
+            break
+        elif "TOTAL" in b_up and "ENGINE" in b_up and "ICE" not in b_up:
+            eng_grand_row = r
+            is_simple_eng_total = True
+            break
+        elif b_val is not None and c_val != "" and not any(k in b_up for k in ("ENGINE", "TOTAL")):
+            eng_rows.append(r)
+            for c in (6, 7, 8, 9, 10, 11, 12):
+                ltr = get_column_letter(c)
+                ws_ps.cell(r, c).value = f"=SUMIF($C$4:$C${last_model_end},$B{r},{ltr}$4:{ltr}${last_model_end})"
+            if "EV" in c_val.upper() or "547380400103" in str(b_val):
+                ev_rows.append(r)
+
+    if ev_total_row and ev_rows:
+        for c in (6, 7, 8, 9, 10, 11, 12):
+            ltr = get_column_letter(c)
+            ws_ps.cell(ev_total_row, c).value = f"=SUM({ltr}{ev_rows[0]}:{ltr}{ev_rows[-1]})"
+    if eng_grand_row:
+        if is_simple_eng_total and eng_rows:
+            for c in (6, 7, 8, 9, 10, 11, 12):
+                ltr = get_column_letter(c)
+                ws_ps.cell(eng_grand_row, c).value = f"=SUM({ltr}{eng_rows[0]}:{ltr}{eng_rows[-1]})"
+        else:
+            # Dec-26 Grand Total sums Diesel Engine + TGDI Engine + EV Total
+            f_grand = ws_ps.cell(eng_grand_row, 6).value
+            if isinstance(f_grand, str) and f_grand.startswith("=SUM("):
+                ws_ps.cell(eng_grand_row, 12).value = f_grand.replace("F", "L")
+
+    return added_shorts
 
 def parse_html_wip_vcs(file_like_or_path):
     """
@@ -252,6 +962,7 @@ def initialize_tcf1_workbook(file_path_or_stream):
             for col in [1, 2, 3, 4, 6, 7, 8, 9]:
                 ws_expected.cell(row=r, column=col).value = None
             
+    repair_workbook_structure_and_formulas(wb, "TCF1")
     return wb
 
 def initialize_tcf2_workbook(file_path_or_stream):
@@ -364,6 +1075,7 @@ def initialize_tcf2_workbook(file_path_or_stream):
             for col in [1, 2, 3, 4, 6, 7, 8, 9]:
                 ws_expected.cell(row=r, column=col).value = None
             
+    repair_workbook_structure_and_formulas(wb, "TCF2")
     return wb
 
 def update_today_vin_generation(wb, vin_list_file_or_stream, track):
@@ -514,7 +1226,10 @@ def update_today_vin_generation(wb, vin_list_file_or_stream, track):
             ws.cell(row=row_idx, column=3).value = rec['desc']
             ws.cell(row=row_idx, column=4).value = rec['color']
             
-    # 4. Backwards-compatibility: write only VCs to old float sheet if present
+    # Extract records to feed new-VC discovery if any appear in Today's VIN List
+    extra_vc_info = {rec['vc']: (rec['desc'], rec['color']) for rec in records}
+
+    # Backwards-compatibility: write only VCs to old float sheet if present
     old_sheet_name = 'Stage wise Float' if track == 'TCF1' else 'Stage wise float'
     if old_sheet_name not in wb.sheetnames and track == 'TCF2':
         if 'Stage wise float ' in wb.sheetnames:
@@ -524,7 +1239,8 @@ def update_today_vin_generation(wb, vin_list_file_or_stream, track):
         for idx, rec in enumerate(records):
             row_idx = idx + 2
             ws_old.cell(row=row_idx, column=2).value = rec['vc']
-            
+
+    repair_workbook_structure_and_formulas(wb, track, extra_vc_info=extra_vc_info)
     return wb
 
 def extract_vcs_from_file(file_or_stream, track, vc_lookup, default_color='light_yellow'):
@@ -814,6 +1530,7 @@ def update_paint_float_data(wb, paint_float_file_or_stream, track, expected_qty=
         raise ValueError(f"Failed to read Paint Float Report file: {e}")
         
     if df.empty:
+        repair_workbook_structure_and_formulas(wb, track)
         return wb
 
     if all(isinstance(c, int) for c in df.columns) or all(str(c).isdigit() for c in df.columns):
@@ -865,6 +1582,26 @@ def update_paint_float_data(wb, paint_float_file_or_stream, track, expected_qty=
         else:
             stage_vcs_dict[col_idx] = []
             
+    # Collect any metadata present in the Paint Float Report for new VCs
+    paint_vc_info = {}
+    paint_desc_col = find_col(['sales description', 'sales_description', 'desc', 'model'])
+    paint_clr_col = find_col(['color', 'colour', 'clr'])
+    for _, p_row in df_filtered.iterrows():
+        p_vc = str(p_row[vin_col]).strip().upper() if pd.notna(p_row[vin_col]) else ""
+        if p_vc and is_valid_vc(p_vc):
+            p_desc = str(p_row[paint_desc_col]).strip() if paint_desc_col is not None and pd.notna(p_row[paint_desc_col]) else ""
+            p_clr = str(p_row[paint_clr_col]).strip() if paint_clr_col is not None and pd.notna(p_row[paint_clr_col]) else ""
+            if p_desc or p_clr or p_vc not in paint_vc_info:
+                paint_vc_info[p_vc] = (p_desc, p_clr)
+
+    # Pre-sync Paint Float VCs (excluding Altroz/000 handled below) so vc_lookup sees new VCs
+    pre_sync_info = {
+        vc_k: info_v for vc_k, info_v in paint_vc_info.items()
+        if not (vc_k.startswith('5442') or 'ALTROZ' in info_v[0].upper() or '000' in info_v[1].upper())
+    }
+    if pre_sync_info:
+        repair_workbook_structure_and_formulas(wb, track, extra_vc_info=pre_sync_info, include_extra_vcs=True)
+
     # Load VIN Color Plan to check Pune plant exclusions
     color_sheet_name = 'VIN Color Plan' if 'VIN Color Plan' in wb.sheetnames else 'Vin Color Plan'
     if color_sheet_name not in wb.sheetnames:
@@ -881,6 +1618,8 @@ def update_paint_float_data(wb, paint_float_file_or_stream, track, expected_qty=
             sales_desc = color_ws.cell(row=r_color, column=5).value  # Col E is Description
             colour_val = color_ws.cell(row=r_color, column=6).value  # Col F is Clr
             short_vc = color_ws.cell(row=r_color, column=4).value  # Col D is Short VC
+            if not short_vc or (isinstance(short_vc, str) and short_vc.startswith('=')):
+                short_vc = vc_str[:9] if len(vc_str) >= 9 else vc_str
             vc_lookup[vc_str] = (sales_desc, colour_val, short_vc)
 
     # Flatten stages column-by-column and apply exclusions
@@ -1040,17 +1779,17 @@ def update_paint_float_data(wb, paint_float_file_or_stream, track, expected_qty=
         if svc_upper.startswith('5468') or 'PUNCH.EV' in desc_upper or 'PUNCH EV' in desc_upper or 'PUNCH.EV' in vc_upper or 'PUNCH EV' in vc_upper:
             return 'NOVA'
         # TCF-1 CNG
-        if 'CNG' in desc_upper or 'CNG' in vc_upper or svc_upper.startswith('549718') or svc_upper.startswith('549722') or svc_upper.startswith('549728'):
+        if 'CNG' in desc_upper or 'CNG' in vc_upper or svc_upper.startswith(('54971225', '549718', '549722', '549728')):
             return 'CNG'
             
         # TCF-2 Eturna (EV)
-        if svc_upper.startswith('5473') or svc_upper.startswith('5483') or 'HARRIER.EV' in desc_upper or 'HARRIER EV' in desc_upper or 'SAFARI.EV' in desc_upper or 'SAFARI EV' in desc_upper or 'HARRIER.EV' in vc_upper or 'SAFARI.EV' in vc_upper:
+        if svc_upper.startswith(('5473', '5483', '5612')) or 'HARRIER.EV' in desc_upper or 'HARRIER EV' in desc_upper or 'SAFARI.EV' in desc_upper or 'SAFARI EV' in desc_upper or 'HARRIER.EV' in vc_upper or 'SAFARI.EV' in vc_upper:
             return 'ETURNA'
         # TCF-2 TGDI (Petrol)
-        if svc_upper.startswith('5478') or svc_upper.startswith('5479') or 'TGDI' in desc_upper or 'TGDI' in vc_upper:
+        if svc_upper.startswith(('5478', '5479', '5609', '5610')) or 'TGDI' in desc_upper or 'TGDI' in vc_upper:
             return 'TGDI'
-        if ' BS6 P' in desc_upper or ' BS6 P2 P' in desc_upper or 'BS6 P2 P' in desc_upper:
-            if 'BS6 D' not in desc_upper and 'P2 D' not in desc_upper:
+        if ' BS6 P' in desc_upper or ' BS6 P2 P' in desc_upper or 'BS6 P2 P' in desc_upper or ' A P ' in desc_upper or ' M P ' in desc_upper:
+            if 'BS6 D' not in desc_upper and 'P2 D' not in desc_upper and ' A D ' not in desc_upper and ' M D ' not in desc_upper:
                 return 'TGDI'
                 
         return 'OTHER'
@@ -1246,4 +1985,5 @@ def update_paint_float_data(wb, paint_float_file_or_stream, track, expected_qty=
                     biw_ws.cell(row=row_idx, column=1).value = idx + 1
                 if color_key in fills:
                     biw_ws.cell(row=row_idx, column=3).fill = fills[color_key]
+    repair_workbook_structure_and_formulas(wb, track, extra_vc_info=paint_vc_info)
     return wb

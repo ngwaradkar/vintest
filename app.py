@@ -1086,6 +1086,8 @@ if generate_clicked:
             st.session_state["tcf2_out_bytes"] = tcf2_out.getvalue()
             st.session_state["tcf1_summary"] = tcf1_wb.summary_counts
             st.session_state["tcf2_summary"] = tcf2_wb.summary_counts
+            st.session_state["tcf1_repaired"] = getattr(tcf1_wb, "auto_repaired_info", {"added_vcs": [], "added_short_vcs": []})
+            st.session_state["tcf2_repaired"] = getattr(tcf2_wb, "auto_repaired_info", {"added_vcs": [], "added_short_vcs": []})
             
             st.toast("3-Day production plans generated successfully!", icon="✅")
         except Exception as e:
@@ -1106,6 +1108,22 @@ if st.session_state.get("plans_generated", False):
         f"- TCF-2 (Harrier/Safari): Day 1 Capacity: `{tcf2_cap_strs[0]}`, Day 2: `{tcf2_cap_strs[1]}`, Day 3: `{tcf2_cap_strs[2]}`.",
         icon="✅"
     )
+
+    rep1 = st.session_state.get("tcf1_repaired", {})
+    rep2 = st.session_state.get("tcf2_repaired", {})
+    added1 = rep1.get("added_vcs", [])
+    added2 = rep2.get("added_vcs", [])
+    if added1 or added2:
+        notes = []
+        if added1:
+            notes.append(f"TCF-1 auto-registered new VC(s): `{', '.join(added1)}`")
+        if added2:
+            notes.append(f"TCF-2 auto-registered new VC(s): `{', '.join(added2)}`")
+        st.info(
+            "🆕 **New VCs Auto-Synced:** " + " | ".join(notes) +
+            ". All `VIN Color Plan` and `Plan Summary` formulas have been repaired automatically (please verify Engine Code if any new VC shows blank Engine Code).",
+            icon="ℹ️"
+        )
     
     dl_col1, dl_col2 = st.columns(2, gap="large")
     with dl_col1:
